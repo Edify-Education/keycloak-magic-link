@@ -1,13 +1,14 @@
 package io.phasetwo.keycloak.magic;
 
 import static org.keycloak.authentication.authenticators.browser.AbstractUsernameFormAuthenticator.ATTEMPTED_USERNAME;
+import static org.keycloak.models.utils.KeycloakModelUtils.findUserByNameOrEmail;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
-import io.phasetwo.keycloak.magic.auth.MagicLinkAuthenticatorFactory;
-import io.phasetwo.keycloak.magic.auth.token.MagicLinkActionToken;
-import io.phasetwo.keycloak.magic.auth.token.MagicLinkContinuationActionToken;
+import io.phasetwo.keycloak.magic.auth.magic.MagicLinkActionToken;
+import io.phasetwo.keycloak.magic.auth.magic.MagicLinkAuthenticatorFactory;
+import io.phasetwo.keycloak.magic.auth.magic.continuation.MagicLinkContinuationActionToken;
 import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.ws.rs.core.UriBuilder;
@@ -49,16 +50,20 @@ import org.keycloak.sessions.AuthenticationSessionModel;
 
 /** common utilities for Magic Link authentication, used by the authenticator and resource */
 @JBossLog
-public class MagicLink {
+public final class MagicLink {
+
+  private MagicLink() {}
 
   public static String MAGIC_LINK = "magic";
   public static String EMAIL_OTP = "email-otp";
 
   public static final String CREATE_NONEXISTENT_USER_CONFIG_PROPERTY =
       "ext-magic-create-nonexistent-user";
+  public static final String EMAIL_OTP_SUBJECT_WITH_CODE_CONFIG_PROPERTY =
+      "ext-magic-email-otp-subject-with-code";
 
-  public static Consumer<UserModel> registerEvent(final EventBuilder event,
-                                                  String authenticatorName) {
+  public static Consumer<UserModel> registerEvent(
+      final EventBuilder event, String authenticatorName) {
     return new Consumer<UserModel>() {
       @Override
       public void accept(UserModel user) {
@@ -83,19 +88,35 @@ public class MagicLink {
     return getOrCreate(session, realm, email, forceCreate, updateProfile, updatePassword, null);
   }
 
+  public static UserModel findUser(
+      KeycloakSession session, RealmModel realm, String emailOrUsername) {
+    // username or email is required, if not provided or empty, exit early and return null
+    if (trimToNull(emailOrUsername) == null) {
+      return null;
+    }
+
+    return findUserByNameOrEmail(session, realm, emailOrUsername);
+  }
+
   public static UserModel getOrCreate(
       KeycloakSession session,
       RealmModel realm,
-      String email,
+      String emailOrUsername,
       boolean forceCreate,
       boolean updateProfile,
       boolean updatePassword,
       Consumer<UserModel> onNew) {
-    UserModel user = KeycloakModelUtils.findUserByNameOrEmail(session, realm, email);
+
+    UserModel user = findUser(session, realm, emailOrUsername);
+    // If the user does not exist, we create it ONLY if forceCreate is true
     if (user == null && forceCreate) {
-      user = session.users().addUser(realm, email);
+      user = session.users().addUser(realm, emailOrUsername);
       user.setEnabled(true);
-      user.setEmail(email);
+
+      if (MagicLink.isValidEmail(emailOrUsername)) {
+        user.setEmail(emailOrUsername);
+      }
+
       if (onNew != null) {
         onNew.accept(user);
       }
@@ -108,15 +129,6 @@ public class MagicLink {
     }
 
     return user;
-  }
-
-  public static MagicLinkActionToken createActionToken(
-      UserModel user,
-      String clientId,
-      OptionalInt validity,
-      Boolean rememberMe,
-      AuthenticationSessionModel authSession) {
-    return createActionToken(user, clientId, validity, rememberMe, authSession, true);
   }
 
   public static MagicLinkContinuationActionToken createExpandedActionToken(
@@ -150,9 +162,15 @@ public class MagicLink {
     String scope = authSession.getClientNote(OIDCLoginProtocol.SCOPE_PARAM);
     String state = authSession.getClientNote(OIDCLoginProtocol.STATE_PARAM);
     String nonce = authSession.getClientNote(OIDCLoginProtocol.NONCE_PARAM);
+    String codeChallenge = authSession.getClientNote(OIDCLoginProtocol.CODE_CHALLENGE_PARAM);
+    String codeChallengeMethod =
+        authSession.getClientNote(OIDCLoginProtocol.CODE_CHALLENGE_METHOD_PARAM);
+    String responseMode = authSession.getClientNote(OIDCLoginProtocol.RESPONSE_MODE_PARAM);
     log.debugf(
         "Attempting MagicLinkAuthenticator for %s, %s, %s", user.getEmail(), clientId, redirectUri);
-    log.debugf("MagicLinkAuthenticator extra vars %s %s %s %b", scope, state, nonce, rememberMe);
+    log.debugf(
+        "MagicLinkAuthenticator extra vars %s %s %s %b %s",
+        scope, state, nonce, rememberMe, responseMode);
     return createActionToken(
         user,
         clientId,
@@ -161,8 +179,11 @@ public class MagicLink {
         scope,
         nonce,
         state,
+        codeChallenge,
+        codeChallengeMethod,
         rememberMe,
-        isActionTokenPersistent);
+        isActionTokenPersistent,
+        responseMode);
   }
 
   public static MagicLinkActionToken createActionToken(
@@ -173,9 +194,22 @@ public class MagicLink {
       String scope,
       String nonce,
       String state,
+      String codeChallenge,
+      String codeChallengeMethod,
       Boolean rememberMe) {
     return createActionToken(
-        user, clientId, redirectUri, validity, scope, nonce, state, rememberMe, true);
+        user,
+        clientId,
+        redirectUri,
+        validity,
+        scope,
+        nonce,
+        state,
+        codeChallenge,
+        codeChallengeMethod,
+        rememberMe,
+        true,
+        null);
   }
 
   public static MagicLinkActionToken createActionToken(
@@ -186,8 +220,11 @@ public class MagicLink {
       String scope,
       String nonce,
       String state,
+      String codeChallenge,
+      String codeChallengeMethod,
       Boolean rememberMe,
-      Boolean isActionTokenPersistent) {
+      Boolean isActionTokenPersistent,
+      String responseMode) {
     // build the action token
     int validityInSecs = validity.orElse(60 * 60 * 24); // 1 day
     int absoluteExpirationInSecs = Time.currentTime() + validityInSecs;
@@ -200,14 +237,18 @@ public class MagicLink {
             scope,
             nonce,
             state,
+            codeChallenge,
+            codeChallengeMethod,
             rememberMe,
-            isActionTokenPersistent);
+            isActionTokenPersistent,
+            responseMode);
     return token;
   }
 
   public static MagicLinkActionToken createActionToken(
       UserModel user, String clientId, String redirectUri, OptionalInt validity) {
-    return createActionToken(user, clientId, redirectUri, validity, null, null, null, false, true);
+    return createActionToken(
+        user, clientId, redirectUri, validity, null, null, null, null, null, false, true, null);
   }
 
   public static String linkFromActionToken(
@@ -256,18 +297,25 @@ public class MagicLink {
 
   public static boolean sendMagicLinkEmail(KeycloakSession session, UserModel user, String link) {
     RealmModel realm = session.getContext().getRealm();
+    ClientModel client = session.getContext().getClient();
     try {
       EmailTemplateProvider emailTemplateProvider =
           session.getProvider(EmailTemplateProvider.class);
       String realmName = getRealmName(realm);
-      List<Object> subjAttr = ImmutableList.of(realmName);
+      String clientName = getClientName(client);
+      String clientId = client.getClientId();
+      List<Object> subjAttr = ImmutableList.of(realmName, clientName);
       Map<String, Object> bodyAttr = Maps.newHashMap();
       bodyAttr.put("realmName", realmName);
+      bodyAttr.put("clientName", clientName);
+      bodyAttr.put("clientId", clientId);
       bodyAttr.put("magicLink", link);
       emailTemplateProvider
           .setRealm(realm)
           .setUser(user)
           .setAttribute("realmName", realmName)
+          .setAttribute("clientName", clientName)
+          .setAttribute("clientId", clientId)
           .send("magicLinkSubject", subjAttr, "magic-link-email.ftl", bodyAttr);
       return true;
     } catch (EmailException e) {
@@ -279,18 +327,25 @@ public class MagicLink {
   public static boolean sendMagicLinkContinuationEmail(
       KeycloakSession session, UserModel user, String link) {
     RealmModel realm = session.getContext().getRealm();
+    ClientModel client = session.getContext().getClient();
     try {
       EmailTemplateProvider emailTemplateProvider =
           session.getProvider(EmailTemplateProvider.class);
       String realmName = getRealmName(realm);
-      List<Object> subjAttr = ImmutableList.of(realmName);
+      String clientName = getClientName(client);
+      String clientId = client.getClientId();
+      List<Object> subjAttr = ImmutableList.of(realmName, clientName);
       Map<String, Object> bodyAttr = Maps.newHashMap();
       bodyAttr.put("realmName", realmName);
+      bodyAttr.put("clientName", clientName);
+      bodyAttr.put("clientId", clientId);
       bodyAttr.put("magicLink", link);
       emailTemplateProvider
           .setRealm(realm)
           .setUser(user)
           .setAttribute("realmName", realmName)
+          .setAttribute("clientName", clientName)
+          .setAttribute("clientId", clientId)
           .send(
               "magicLinkContinuationSubject",
               subjAttr,
@@ -303,20 +358,25 @@ public class MagicLink {
     return false;
   }
 
-  public static boolean sendOtpEmail(KeycloakSession session, UserModel user, String code) {
+  public static boolean sendOtpEmail(
+      KeycloakSession session, UserModel user, String code, Boolean subjectWithCode) {
     RealmModel realm = session.getContext().getRealm();
+    ClientModel client = session.getContext().getClient();
     try {
       EmailTemplateProvider emailTemplateProvider =
           session.getProvider(EmailTemplateProvider.class);
       String realmName = getRealmName(realm);
-      List<Object> subjAttr = ImmutableList.of(realmName);
+      String clientName = getClientName(client);
+      List<Object> subjAttr = ImmutableList.of(realmName, clientName, code);
       Map<String, Object> bodyAttr = Maps.newHashMap();
       bodyAttr.put("code", code);
+      String subjectFormatKey = subjectWithCode ? "otpSubjectWithCode" : "otpSubject";
       emailTemplateProvider
           .setRealm(realm)
           .setUser(user)
           .setAttribute("realmName", realmName)
-          .send("otpSubject", subjAttr, "otp-email.ftl", bodyAttr);
+          .setAttribute("clientName", clientName)
+          .send(subjectFormatKey, subjAttr, "otp-email.ftl", bodyAttr);
       return true;
     } catch (EmailException e) {
       log.error("Failed to send otp mail", e);
@@ -326,6 +386,10 @@ public class MagicLink {
 
   public static String getRealmName(RealmModel realm) {
     return Strings.isNullOrEmpty(realm.getDisplayName()) ? realm.getName() : realm.getDisplayName();
+  }
+
+  public static String getClientName(ClientModel client) {
+    return Strings.isNullOrEmpty(client.getName()) ? client.getClientId() : client.getName();
   }
 
   public static final String MAGIC_LINK_AUTH_FLOW_ALIAS = "magic link";
@@ -447,6 +511,9 @@ public class MagicLink {
   }
 
   public static boolean isValidEmail(String email) {
+    if (email == null) {
+      return false;
+    }
     try {
       InternetAddress a = new InternetAddress(email);
       a.validate();

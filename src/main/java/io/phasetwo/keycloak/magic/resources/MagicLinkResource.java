@@ -1,7 +1,9 @@
 package io.phasetwo.keycloak.magic.resources;
 
+import static io.phasetwo.keycloak.magic.MagicLink.MAGIC_LINK;
+
 import io.phasetwo.keycloak.magic.MagicLink;
-import io.phasetwo.keycloak.magic.auth.token.MagicLinkActionToken;
+import io.phasetwo.keycloak.magic.auth.magic.MagicLinkActionToken;
 import io.phasetwo.keycloak.magic.representation.MagicLinkRequest;
 import io.phasetwo.keycloak.magic.representation.MagicLinkResponse;
 import jakarta.ws.rs.*;
@@ -17,10 +19,8 @@ import org.keycloak.models.ClientModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.UserModel;
 
-import static io.phasetwo.keycloak.magic.MagicLink.MAGIC_LINK;
-
 @JBossLog
-public class MagicLinkResource extends AbstractAdminResource {
+public final class MagicLinkResource extends AbstractAdminResource {
 
   public MagicLinkResource(KeycloakSession session) {
     super(session);
@@ -30,8 +30,31 @@ public class MagicLinkResource extends AbstractAdminResource {
   @Consumes(MediaType.APPLICATION_JSON)
   @Produces(MediaType.APPLICATION_JSON)
   public MagicLinkResponse createMagicLink(final MagicLinkRequest rep) {
-    if (!permissions.users().canManage())
-      throw new ForbiddenException("magic link requires manage-users");
+    String emailOrUsername = rep.getEmail();
+    boolean forceCreate = rep.isForceCreate();
+    boolean sendEmail = rep.isSendEmail();
+
+    if (rep.getUsername() != null) {
+      emailOrUsername = rep.getUsername();
+      forceCreate = false;
+    }
+
+    UserModel user = MagicLink.findUser(session, realm, emailOrUsername);
+
+    if (user != null) {
+        if (!permissions.users().canManage(user))
+          throw new ForbiddenException("can't manager user " + user.getUsername());
+    } else {
+        if (!forceCreate) {
+            throw new NotFoundException(
+                    String.format(
+                            "User with email/username %s not found, and forceCreate is off.", emailOrUsername));
+        }
+
+        if (!permissions.users().canManage()) {
+            throw new ForbiddenException("magic link requires manage-users");
+        }
+    }
 
     ClientModel client = session.clients().getClientByClientId(realm, rep.getClientId());
     if (client == null)
@@ -40,31 +63,22 @@ public class MagicLinkResource extends AbstractAdminResource {
       throw new BadRequestException(
           String.format("redirectUri %s disallowed by client.", rep.getRedirectUri()));
 
-    String emailOrUsername = rep.getEmail();
-    boolean forceCreate = rep.isForceCreate();
-    boolean updateProfile = rep.isUpdateProfile();
-    boolean updatePassword = rep.isUpdatePassword();
-    boolean sendEmail = rep.isSendEmail();
-
-    if (rep.getUsername() != null) {
-      emailOrUsername = rep.getUsername();
-      forceCreate = false;
-      sendEmail = false;
+    // previous lookup failed, permission to manage all users is verified, so try to create the user now
+    if (user == null)
+    {
+        user = MagicLink.getOrCreate(
+                session,
+                realm,
+                emailOrUsername,
+                true,
+                rep.isUpdateProfile(),
+                rep.isUpdatePassword(),
+                MagicLink.registerEvent(event, MAGIC_LINK));
     }
 
-    UserModel user =
-        MagicLink.getOrCreate(
-            session,
-            realm,
-            emailOrUsername,
-            forceCreate,
-            updateProfile,
-            updatePassword,
-            MagicLink.registerEvent(event, MAGIC_LINK));
-    if (user == null)
-      throw new NotFoundException(
-          String.format(
-              "User with email/username %s not found, and forceCreate is off.", emailOrUsername));
+    if (user.getEmail() == null || user.getEmail().isBlank()) {
+      sendEmail = false;
+    }
 
     MagicLinkActionToken token =
         MagicLink.createActionToken(
@@ -75,8 +89,11 @@ public class MagicLinkResource extends AbstractAdminResource {
             rep.getScope(),
             rep.getNonce(),
             rep.getState(),
+            rep.getCodeChallenge(),
+            rep.getCodeChallengeMethod(),
             rep.getRememberMe(),
-            rep.getActionTokenPersistent());
+            rep.getActionTokenPersistent(),
+            rep.getResponseMode());
     String link = MagicLink.linkFromActionToken(session, realm, token);
     boolean sent = false;
     if (sendEmail) {
